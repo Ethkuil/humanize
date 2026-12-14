@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from hmz.coganchor import nous
+from hmz.coganchor import models, nous
 from hmz.coganchor.agents import (
     AgentBase,
     Budget,
@@ -35,11 +35,16 @@ from hmz.harnessdrivers.builtin.claude.claude_agent import (
     ClaudeCodeAgentConfig,
 )
 from hmz.harnessdrivers.builtin.dsh.agent import DshAgent, DshAgentConfig
+from hmz.harnessdrivers.builtin.mcode.mcode_agent import (
+    MiniMaxCodeAgent,
+    MiniMaxCodeAgentConfig,
+)
 from hmz.harnessdrivers.builtin.opencode.opencode_agent import (
     OpencodeAgent,
     OpencodeAgentConfig,
 )
 from hmz.harnessdrivers.builtin.pi.agent import PiAgent, PiAgentConfig
+from hmz.model.accounts import Model
 from hmz.model.nous import Graph, Node, Nous
 from tests.homes import setting
 from tests.integration.doubles_agents import (
@@ -51,6 +56,7 @@ from tests.integration.doubles_agents import (
 )
 from tests.integration.test_agents_claude import CLAUDE as CLAUDE_RUN
 from tests.integration.test_agents_opencode import OPENCODE as OPENCODE_REACHING
+from tests.unit.coganchor.agents.doubles_u4 import offering
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -427,6 +433,124 @@ def test_an_effort_is_carried_down_the_ladder_of_the_cli_taking_over(
 
     assert stood_in is not None
     assert stood_in.effort == carried
+
+
+def test_a_turn_effort_follows_an_unpinned_fallback(places: Standins) -> None:
+    nous.then("claude/claude-stand-in", ["opencode/opencode/stand-in"])
+    session = ClaudeCodeAgent(CLAUDE).new()
+    list(session.stream("hard", effort="ultracode"))
+    list(session.stream("default", effort="auto"))
+    session("ordinary")
+
+    assert [call.flag("--variant") for call in places.calls("opencode")] == [
+        "max",
+        None,
+        "high",
+    ]
+    assert [call.flag("--session") for call in places.calls("opencode")] == [
+        None,
+        "ses_stand_in",
+        "ses_stand_in",
+    ]
+
+
+@pytest.mark.parametrize(("configured", "override"), [("high", "low"), ("low", "high")])
+def test_fallback_checks_the_models_rungs_for_this_turn(
+    places: Standins, monkeypatch: pytest.MonkeyPatch, configured: str, override: str
+) -> None:
+    monkeypatch.setattr(
+        models, "offered", offering(Model(name="minimax/plain", efforts=("low",)))
+    )
+    places.install(
+        "mcode",
+        """
+note(sys.stdin.read())
+out({"type": "exec.started", "sessionId": "mcode-session"})
+out({"type": "item.completed", "item": {"type": "agent_message", "content": "done"}})
+out({"type": "exec.completed", "result": {"status": "succeeded"}})
+""",
+    )
+    nous.then("claude/claude-stand-in", ["mcode/minimax/plain", "opencode/backup"])
+    agent = ClaudeCodeAgent(dataclasses.replace(CLAUDE, effort=configured))
+    session = agent.new()
+
+    session("before")
+    list(session.stream("override", effort=override))
+    session("after")
+
+    ordinary = ["before", "after"]
+    assert places.said("mcode") == (ordinary if configured == "low" else ["override"])
+    assert places.said("opencode") == (
+        ordinary if configured == "high" else ["override"]
+    )
+    assert all(call.flag("--effort") == "low" for call in places.calls("mcode"))
+    assert all(call.flag("--variant") == "high" for call in places.calls("opencode"))
+    assert session.effort == agent.effort == configured
+
+
+def test_an_unpinned_self_fallback_that_rejects_the_turn_effort_advances_the_graph(
+    places: Standins, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        models, "offered", offering(Model(name="minimax/plain", efforts=("low",)))
+    )
+    places.install("mcode", "sys.exit(1)")
+    nous.put(
+        Nous(
+            "pinned",
+            graph=Graph(
+                "first",
+                (
+                    Node(
+                        "first",
+                        use="mcode/minimax/plain:low",
+                        on=(("*", "unpinned"),),
+                    ),
+                    Node(
+                        "unpinned",
+                        use="mcode/minimax/plain",
+                        on=(("*", "backup"),),
+                    ),
+                    Node("backup", use="opencode/backup"),
+                ),
+            ),
+        )
+    )
+    agent = MiniMaxCodeAgent(
+        MiniMaxCodeAgentConfig(model="minimax/plain", effort="low", nous="pinned")
+    )
+    session = agent.new()
+
+    list(session.stream("override", effort="high"))
+
+    assert places.said("opencode") == ["override"]
+    assert places.calls("opencode")[0].flag("--variant") == "high"
+    assert session.effort == agent.effort == "low"
+
+
+def test_pinned_nodes_keep_their_effort_at_entry_and_on_fallback(
+    places: Standins,
+) -> None:
+    places.install("claude", CLAUDE_CRASHING)
+    nous.put(
+        Nous(
+            "pinned",
+            graph=Graph(
+                "first",
+                (
+                    Node(
+                        "first", use="claude/claude-stand-in:high", on=(("*", "then"),)
+                    ),
+                    Node("then", use="opencode/opencode/stand-in:low"),
+                ),
+            ),
+        )
+    )
+    session = ClaudeCodeAgent(dataclasses.replace(CLAUDE, nous="pinned")).new()
+    list(session.stream("hello", effort="max"))
+
+    assert places.calls("claude")[0].flag("--effort") == "high"
+    assert places.calls("opencode")[0].flag("--variant") == "low"
 
 
 def test_a_fault_with_no_edge_fails_the_graph(places: Standins) -> None:

@@ -14,7 +14,7 @@ import shlex
 import stat
 import time
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
+from typing import TYPE_CHECKING, Any, ClassVar, NoReturn, cast
 
 import pytest
 from pydantic import BaseModel
@@ -61,7 +61,7 @@ from tests.unit.coganchor.agents.doubles_core import (
 from tests.unit.coganchor.agents.doubles_u5 import afar, carried
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Generator, Iterable
     from pathlib import Path
 
     from hmz.coganchor.launch import Launch
@@ -509,6 +509,89 @@ def test_auto_effort_is_no_rung(effort: str) -> None:
     agent = Scripted(AgentConfig(model="m", effort=effort))
     assert agent.effort == ""
     assert agent.new().effort == ""
+
+
+def test_a_fork_during_a_turn_inherits_only_the_persistent_effort() -> None:
+    agent = Scripted(backend="claude", script=_forking())
+    parent = agent.new()
+    parent("seed")
+    parent.effort = "low"
+    turn = parent.stream("think", effort="high")
+    next(turn)
+    assert parent.effort == "high"
+    child = parent.fork()
+    list(turn)
+    assert child.effort == parent.effort == "low"
+
+
+@pytest.mark.parametrize(
+    ("effort", "error"),
+    [("bogus", Unserved), (False, TypeError), (0, TypeError), (42, TypeError)],
+)
+def test_invalid_effort_leaves_the_turn_and_its_fork_untouched(
+    effort: Any, error: type[Exception]
+) -> None:
+    agent = Scripted(backend="claude", session=Steered, script=_forking())
+    session = agent.new()
+    session("seed")
+    session.effort = "low"
+    child = session.fork()
+    events = heard(agent)
+
+    with pytest.raises(error):
+        next(session.stream("bad turn", effort=effort))
+    with pytest.raises(error):
+        session.pursue("bad goal", effort=effort, suppress=True)
+
+    assert events == []
+    assert session.told == ["seed"]
+    assert session.effort == "low"
+    # The fork can still open only if neither call advanced its parent.
+    assert child("continue") == "done"
+
+
+def test_overlapping_streams_cannot_replace_or_leak_the_turn_effort() -> None:
+    session = Scripted(backend="claude", script=_said(Event("text", "working"))).new()
+    session.effort = "low"
+    first = cast("Generator[Event]", session.stream("first", effort="high"))
+    second = cast("Generator[Event]", session.stream("second", effort="max"))
+    next(first)
+    with pytest.raises(RuntimeError, match="already taking a turn"):
+        next(second)
+    with pytest.raises(RuntimeError, match="already taking a turn"):
+        session.pursue("goal", effort="max")
+    assert session.effort == "high"
+    assert session.told == ["first"]
+    first.close()
+    second.close()
+    assert session.effort == "low"
+    list(session.stream("next"))
+    assert session.told == ["first", "next"]
+
+
+def test_a_goal_can_stream_at_the_goals_effort() -> None:
+    class StreamingGoal(Turns):
+        def _pursue(self, objective: str) -> str:
+            return self(objective)
+
+    session = Scripted(
+        backend="claude",
+        session=StreamingGoal,
+        script=lambda turn, _: [Event("result", turn.effort)],
+    ).new()
+    session.effort = "low"
+    assert session.pursue("think", effort="high") == "high"
+    assert session.pursue("default", effort="auto") == ""
+    assert session("next") == "low"
+
+
+def test_an_aborted_turn_preserves_an_explicit_auto() -> None:
+    agent = Scripted(AgentConfig(model="m", effort="high"), backend="claude")
+    session = agent.new()
+    session.effort = "auto"
+    with pytest.raises(NotImplementedError):
+        session.pursue("impossible", effort="max")
+    assert session.effort == ""
 
 
 def test_a_rung_off_the_ladder_is_refused_wherever_it_arrives() -> None:

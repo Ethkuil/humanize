@@ -309,7 +309,7 @@ Inspect your fakes after the run finishes.
 | | `sessions` | Every `FakeSession` opened |
 | | `live`, `peak`, `closed` | Currently open sessions, peak concurrent sessions, and close count |
 | `FakeSession` | `prompts` | Every prompt received, including added hook context and stop hook reasons |
-| | `requests` | Every turn requested, with limits and schema |
+| | `requests` | Every turn requested, with limits, schema, and the requested `effort` (`None` when inherited) |
 | | `tools` | Every `session.tool` call as `(name, input, allowed)` |
 | | `steered` | Every steer as `(text, queued)` |
 | | `placement`, `placements` | Current location, and history of where it was opened or moved |

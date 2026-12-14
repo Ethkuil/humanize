@@ -1636,7 +1636,7 @@ class HarnessSession:
                     body = f"{body}\n\n{submitted.context}"
             again = 0
             while True:
-                said = await self._taken(body, request.output_schema, goal=goal)
+                said = await self._taken(body, request, goal=goal)
                 if self._over is not None:
                     break
                 if self._interrupted:
@@ -1724,9 +1724,7 @@ class HarnessSession:
         if sink is not None:
             sink.add(cost=0.0, output_tokens=0, duration=duration)
 
-    async def _taken(
-        self, body: str, schema: type[pydantic.BaseModel] | None, *, goal: bool
-    ) -> str:
+    async def _taken(self, body: str, request: TurnRequest, *, goal: bool) -> str:
         """Takes one coganchor turn or goal on a thread of its own, and answers with its text.
 
         Returns:
@@ -1756,7 +1754,7 @@ class HarnessSession:
             body = "\n\n".join([body, *steered])
         threading.Thread(
             target=self._call,
-            args=(loop, landed, take, returned, settle, body, schema, goal),
+            args=(loop, landed, take, returned, settle, body, request, goal),
             name=f"{self._agent.id}-turn",
             daemon=True,
         ).start()
@@ -1782,12 +1780,12 @@ class HarnessSession:
         returned: threading.Event,
         settle: Callable[[], None] | None,
         body: str,
-        schema: type[pydantic.BaseModel] | None,
+        request: TurnRequest,
         goal: bool,  # noqa: FBT001 -- positional, as a thread's arguments are
     ) -> None:
         """The coganchor call one turn is, on the thread it runs on."""
         try:
-            said = self._called(take, settle, body, schema, goal=goal)
+            said = self._called(take, settle, body, request, goal=goal)
         except BaseException as why:  # noqa: BLE001 -- carried to the loop, not handled
             _posted(loop, _failed, landed, why)
         else:
@@ -1803,7 +1801,7 @@ class HarnessSession:
         take: int,
         settle: Callable[[], None] | None,
         body: str,
-        schema: type[pydantic.BaseModel] | None,
+        request: TurnRequest,
         *,
         goal: bool,
     ) -> str:
@@ -1816,11 +1814,14 @@ class HarnessSession:
             self._running = True
             self._rose = {}
         if goal:
-            return self._session.pursue(body)
+            return self._session.pursue(body, effort=request.effort)
         said = ""
-        # Said only where it is so, so that a session written before chats were is still one.
-        natively = {"native": True} if self._native else {}
-        for event in self._session.stream(body, schema=schema, **natively):
+        for event in self._session.stream(
+            body,
+            schema=request.output_schema,
+            native=self._native,
+            effort=request.effort,
+        ):
             if event.kind == "result":
                 said = event.text
         return said.strip()

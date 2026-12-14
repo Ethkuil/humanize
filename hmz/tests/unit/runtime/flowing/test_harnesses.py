@@ -108,17 +108,28 @@ class Conversation:
         self.named: str | None = None
         self.prompts: list[str] = []
         self.pursued: list[str] = []
+        self.efforts: list[str | None] = []
         self.closed = 0
         self.cuts: list[str] = []
 
-    def stream(self, body: str, *, schema: Any = None) -> Iterator[Said]:
+    def stream(
+        self,
+        body: str,
+        *,
+        schema: Any = None,
+        native: bool = False,
+        effort: str | None = None,
+    ) -> Iterator[Said]:
+        del schema, native
+        self.efforts.append(effort)
         self.prompts.append(body)
         self.named = "conversation-1"
         said = self.agent.reply(body)
         yield Said("text", "thinking")
         yield Said("result", f"  {said}  ")
 
-    def pursue(self, body: str) -> str:
+    def pursue(self, body: str, *, effort: str | None = None) -> str:
+        self.efforts.append(effort)
         self.pursued.append(body)
         self.named = "conversation-1"
         return "pursued"
@@ -1354,12 +1365,14 @@ async def test_a_goal_is_the_harness_own_where_it_has_one(
 ) -> None:
     session = await _session(open_agent(_spec(harness)), tmp_path)
 
-    said = await session.turn(TurnRequest("/goal ship it"), Sink())
+    request = TurnRequest("/goal ship it", effort="auto" if pursued else None)
+    said = await session.turn(request, Sink())
 
     conversation = session.coganchor
     assert isinstance(conversation, Conversation)
     if pursued:
         assert (said, conversation.pursued) == ("pursued", ["ship it"])
+        assert conversation.efforts == ["auto"]
     else:
         assert conversation.prompts == ["/goal ship it"]
 
@@ -1394,7 +1407,7 @@ async def test_the_hooks_around_a_turn_shape_what_the_cli_is_told(
     hooks.set(HookKind.SESSION_END, end)
     session = await _session(open_agent(_spec()), tmp_path, hooks)
 
-    said = await session.turn(TurnRequest("fix it"), Sink())
+    said = await session.turn(TurnRequest("fix it", effort="high"), Sink())
     await session.turn(TurnRequest("again"), Sink())
     await session.close()
     await session.close()
@@ -1406,6 +1419,7 @@ async def test_the_hooks_around_a_turn_shape_what_the_cli_is_told(
         "now the tests",
     ]
     assert conversation.prompts[2] == "again\n\nbe brief"
+    assert conversation.efforts == ["high", "high", None, None]
     assert said == "re: now the tests"
     assert fired.count(HookKind.SESSION_START) == 1
     assert fired.count(HookKind.SESSION_END) == 1

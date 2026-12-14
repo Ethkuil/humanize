@@ -182,6 +182,7 @@ class HumanSession(SessionBase):
         *,
         schema: type[BaseModel] | None = None,
         native: bool = False,
+        effort: str | None = None,
     ) -> Iterator[Event]:
         """Says something to the person and waits for what they say back.
 
@@ -200,13 +201,14 @@ class HumanSession(SessionBase):
             shown a schema: they are asked a question per field and it is built out of the
             answers, which is :meth:`_filled`.
           native: Ignored: a person has no harness to read their words natively.
+          effort: Ignored.
 
         Yields:
           One `result`: what they said back, the shape they filled in as its own JSON, or ""
           once there will be nothing more -- which is how a flow that is a conversation learns
           the conversation is over, and how one that asked for a shape learns nobody answered.
         """
-        del native
+        del native, effort
         if schema is None:
             yield Event(kind="result", text=self._agent.prompted() or "")
             return

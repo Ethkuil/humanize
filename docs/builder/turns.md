@@ -69,6 +69,7 @@ function = "__init__:finish"
 | `harness_runtime=` | Where the agent's CLI runs when the turn works on another machine: an `Env`, a `Machine`, or `None` to let Humanize choose. See [Where the harness runs](#where-the-harness-runs). |
 | `output_schema=` | A pydantic model to get back instead of text. See [Typed answers](/builder/shapes). |
 | `budget=` | A `Budget` for this turn alone. |
+| `effort=` | [Switch effort for one turn](#switch-effort-for-one-turn) without changing the agent's default. |
 
 Run the flow from the CLI:
 
@@ -222,6 +223,20 @@ Set at least one of `duration`, `cost`, or `output_tokens` on `Budget`:
 - Leave `graceful=True` (the default) to let a turn finish and return normally when it hits its own limit.
 - Check `spent.own` when catching `BudgetExceeded`. `True` means only this turn's budget ran out, so the flow can take another turn in the session; `False` means the flow's or caller's budget is spent.
 
+## Switch effort for one turn
+
+Choose a rung from the [harness's ladder](/reference/agents#effort-ladders) for one call to `run`. The choice covers steers and any continuation requested by a `STOP` hook.
+
+```python
+plan = await coder.run(task, session=session, effort="high")
+await coder.run("Implement the plan.", session=session, effort="low")
+await coder.run("Summarize the changes.", session=session)
+```
+
+The last turn uses `coder.effort`, as does passing `None` or `""`. Pass `"auto"` to request the harness default even when the agent has a configured effort. Overrides leave forks and saved flow state unchanged.
+
+A [nous](/user/nous) node with an explicit rung keeps it, including the entry node. An unpinned fallback translates this turn's effort to its own ladder. If the driver reports that the model cannot take that rung, the graph skips it for this turn. On Cursor and Antigravity, choose a model ID without a fixed rung to vary effort between turns.
+
 ## Steer a running turn
 
 Call `steer` on an agent with `SteeringAgentMixin` to send words into a running turn.
@@ -274,7 +289,8 @@ Import turn exceptions from `hmz.flows`.
 | `CapabilityNotGranted` | The prompt starts with `/goal` or `/loop` and the role lacks the mixin. See [Goals](/builder/goals). |
 | `BudgetExceeded` | A budget over the turn is spent, before or during the turn. A flow's budget, once spent, stays spent. |
 | `FlowCancelled` | The epic, or the flow that called this one, has already ended. `spawn` and `steer` raise it too. |
-| `UnsupportedOperation` | The harness cannot do this, such as carry the session to another machine, or run where `harness_runtime` asks. |
+| `UnsupportedOperation` | The harness cannot do this, such as carry the session to another machine, run where `harness_runtime` asks, or take a non-empty `effort` on an `Outworlder` or generic `acp` role. |
+| `ValueError`, `TypeError` | `effort` is not on the harness's ladder (`ValueError`), or `effort` is neither `None` nor a `str` (`TypeError`). |
 | `OutputSchemaError` | The answer does not fit `output_schema`. |
 | `HarnessNotInstalled`, `HarnessMissing`, `HarnessSandboxed` | The CLI is not installed where it is to run, would not start, or could not be held to the role's permission there. |
 | `HarnessRefused`, `HarnessThrottled`, `ModelUnavailable` | The provider refused the credential, the rate or quota, or the model. |

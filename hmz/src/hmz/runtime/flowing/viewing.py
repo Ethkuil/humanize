@@ -322,6 +322,20 @@ def _command(prompt: str, word: str) -> bool:
 # --------------------------------------------------------------------------------- agents
 
 
+def _turn_effort(effort: object, harness: HarnessKind, role: str) -> str | None:
+    """Check the request before placing the turn or opening a conversation."""
+    from hmz.coganchor.agents.config import Unserved, checked_effort
+
+    if harness is HarnessKind.ACP and isinstance(effort, str) and effort:
+        raise UnsupportedOperation(f"{role}: no per-turn reasoning effort")
+    try:
+        return checked_effort(harness, effort)
+    except TypeError as error:
+        raise TypeError(f"{role}: {error}") from error
+    except Unserved as error:
+        raise ValueError(f"{role}: {error}") from error
+
+
 class AgentView:
     """An agent, as one flow is handed it: a driver, and what the role was granted.
 
@@ -638,6 +652,7 @@ class AgentView:
         env: Env | None = None,
         harness_runtime: Env | Machine | None = None,
         budget: Budget | None = None,
+        effort: str | None = None,
     ) -> str: ...
 
     @overload
@@ -650,6 +665,7 @@ class AgentView:
         harness_runtime: Env | Machine | None = None,
         output_schema: type[TOutput],
         budget: Budget | None = None,
+        effort: str | None = None,
     ) -> TOutput: ...
 
     async def run(
@@ -661,8 +677,10 @@ class AgentView:
         harness_runtime: Env | Machine | None = None,
         output_schema: type[pydantic.BaseModel] | None = None,
         budget: Budget | None = None,
+        effort: str | None = None,
     ) -> str | pydantic.BaseModel:
         taken = self._own(session)
+        effort = _turn_effort(effort, self.harness, self._role)
         if nowhere(self._driver.harness):
             if harness_runtime is not None:
                 raise UnsupportedOperation(
@@ -720,7 +738,7 @@ class AgentView:
         cut = None if hard is None else _Cut(node.run.loop, handle, hard)
         try:
             said = await handle.turn(
-                TurnRequest(prompt, output_schema, limits),
+                TurnRequest(prompt, output_schema, limits, effort=effort),
                 _Naming(node, taken) if taken._naming else _Sink(node),
             )
         except asyncio.CancelledError:
@@ -2215,6 +2233,7 @@ class OutworlderView:
         env: Env | None = None,
         harness_runtime: Env | Machine | None = None,
         budget: Budget | None = None,
+        effort: str | None = None,
         context: Sequence[Any] = (),
     ) -> str: ...
 
@@ -2228,6 +2247,7 @@ class OutworlderView:
         harness_runtime: Env | Machine | None = None,
         output_schema: type[TOutput],
         budget: Budget | None = None,
+        effort: str | None = None,
         context: Sequence[Any] = (),
     ) -> TOutput: ...
 
@@ -2240,6 +2260,7 @@ class OutworlderView:
         harness_runtime: Env | Machine | None = None,
         output_schema: type[pydantic.BaseModel] | None = None,
         budget: Budget | None = None,
+        effort: str | None = None,
         context: Sequence[Any] = (),
     ) -> str | pydantic.BaseModel:
         if harness_runtime is not None:
@@ -2248,6 +2269,7 @@ class OutworlderView:
                 f"{self._role or 'outworlder'}: whoever is outside the run has no harness "
                 "to run anywhere"
             )
+        _turn_effort(effort, self.harness, self._role or "outworlder")
         if env is not None and type(env) is not EnvView:
             raise TypeError(f"{env!r} is not an environment this run handed out")
         blocks = _checked(context)

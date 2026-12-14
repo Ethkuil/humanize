@@ -572,6 +572,8 @@ class SessionBase(ABC):
         #: What this conversation is to think at from its next turn on, where it has been
         #: told something other than what its agent runs at, and None where it has not.
         self._effort: str | None = None
+        #: Only the worker holding _lock sets this. A fork inherits _effort alone.
+        self._turn_effort: str | None = None
         #: What this conversation has cost and how fast, written as the backend says what
         #: each request came to rather than once the turn is over: a turn is minutes long,
         #: and a rate that stood still for all of them would be a rate of nothing.
@@ -1221,7 +1223,11 @@ class SessionBase(ABC):
         through an answer, and a flow that changed it mid-turn would be describing a turn that
         never happened.
         """
-        rung = self._effort or self._agent.effort
+        rung = self._turn_effort or self._effort or self._agent.effort
+        # Native goals that bypass stream also bypass the nous walk. They run at
+        # the entry node, whose pin is the virtual agent's configured effort.
+        if self._turn_effort and not self._working and self._agent.config.nous:
+            rung = self._agent.config.effort or rung
         # `auto` is the word for no rung, and this is where it becomes one: "" is what every
         # driver asks about. It cannot be settled in the setter, because "" already means
         # something there -- going back to what the agent runs at -- and the two are opposite
@@ -1240,8 +1246,17 @@ class SessionBase(ABC):
             itself -- the ladder belongs to the CLI, and one conversation of it is in no
             position to have a rung the others have not.
         """
-        self._agent._thinks(effort)
-        self._effort = effort or None
+        self._effort = self._agent._thinks(effort)
+
+    @contextlib.contextmanager
+    def _at_effort(self, effort: str | None) -> Generator[None]:
+        """Scope a rung while holding the session lock. A goal can re-enter stream."""
+        previous = self._turn_effort
+        self._turn_effort = effort or previous
+        try:
+            yield
+        finally:
+            self._turn_effort = previous
 
     @overload
     def __call__(self, prompt: str, *, suppress: bool = False) -> str: ...
@@ -1374,6 +1389,7 @@ class SessionBase(ABC):
         *,
         schema: type[BaseModel] | None = None,
         native: bool = False,
+        effort: str | None = None,
     ) -> Iterator[Event]:
         """Sends one turn, saying what the agent says as it says it.
 
@@ -1399,18 +1415,23 @@ class SessionBase(ABC):
           native: Whether the prompt is a line a person typed in a chat, to be read as the
             harness's own prompt would read it (:mod:`hmz.coganchor.agents.native`) rather
             than as text. A driver reads it as :attr:`native_turn` while the turn is taken.
+          effort: The rung for this turn alone, "auto" for the default, or None to inherit.
 
         Yields:
           What the agent said, in the order it said it.
 
         Raises:
+          TypeError: If effort is neither a string nor None.
+          Unserved: If the backend has no such effort.
+          RuntimeError: If this thread already has a stream open on this session.
           subprocess.CalledProcessError: If the turn fails, as for :meth:`__call__`.
         """
+        effort = self._agent._thinks(effort)
         # The whole turn under the session's own lock, rather than only the part where the
         # backend is spoken to: the moments a turn fires and the events it says are the turn
         # as much as the process is, and two threads calling one session are two turns one
         # after the other. A conversation is a sequence, however many are driving it.
-        with self._lock, self._taking():
+        with self._lock, self._taking(), self._at_effort(effort):
             self._native_turn = native
             try:
                 yield from self._turning(prompt, schema=schema)
@@ -1449,6 +1470,10 @@ class SessionBase(ABC):
           Nothing, for as long as the turn is being taken.
         """
         with self._turn_guard:
+            # The session lock is reentrant for goals and drivers. Two interleaved
+            # streams on the same thread could otherwise restore effort out of order.
+            if self._working:
+                raise RuntimeError("session is already taking a turn")
             self._nth_turn += 1
             self._over = self._cut = ""
             self._waking.clear()
@@ -1675,7 +1700,7 @@ class SessionBase(ABC):
                     raise last
                 step = walk.next(answer.fault)
                 continue
-            stood_in = self._agent.stand_in(step.nous)
+            stood_in, effort = self._agent._for_step(step.nous, self._turn_effort)
             if stood_in is None or (
                 stood_in is not self._agent and not self._may_stand_in(stood_in)
             ):
@@ -1700,7 +1725,11 @@ class SessionBase(ABC):
             try:
                 taking = (
                     self._tries(
-                        prompt, schema=schema, at=step.nous, deadline=step.deadline
+                        prompt,
+                        schema=schema,
+                        at=step.nous,
+                        effort=effort,
+                        deadline=step.deadline,
                     )
                     if stood_in is self._agent
                     else self._instead(
@@ -1708,6 +1737,7 @@ class SessionBase(ABC):
                         prompt,
                         schema=schema,
                         at=step.nous,
+                        effort=effort,
                         deadline=step.deadline,
                     )
                 )
@@ -1748,6 +1778,7 @@ class SessionBase(ABC):
         *,
         schema: type[BaseModel] | None = None,
         at: str = "",
+        effort: str | None,
         deadline: float | None = None,
     ) -> Iterator[Event]:
         """One turn taken here, tried again as the concrete nous it is taken at says.
@@ -1761,6 +1792,7 @@ class SessionBase(ABC):
           prompt: The input prompt for this turn, as the backend is to be given it.
           schema: The shape to answer in, or None.
           at: The concrete nous it is taken at, whose tries are these, or "" for this agent's.
+          effort: The turn override resolved for this node, or None to inherit.
           deadline: The `time.monotonic()` past which no try is begun, or None for none.
 
         Yields:
@@ -1813,7 +1845,10 @@ class SessionBase(ABC):
                 # by no name until its backend gives it one.
                 self._named_as = None
             try:
-                yield from self._stream(self._shaped_ask(prompt, schema), schema=schema)
+                with self._at_effort(effort):
+                    yield from self._stream(
+                        self._shaped_ask(prompt, schema), schema=schema
+                    )
             except Unrecoverable:
                 # A turn that would fail the same way however often it is taken, and
                 # wherever it is taken: a prompt longer than the model's context window is
@@ -2117,6 +2152,7 @@ class SessionBase(ABC):
         *,
         schema: type[BaseModel] | None = None,
         at: str = "",
+        effort: str | None,
         deadline: float | None = None,
     ) -> Iterator[Event]:
         """This turn, taken in a session of the agent this one falls back to.
@@ -2143,6 +2179,7 @@ class SessionBase(ABC):
             one that cannot is asked in the prompt.
           schema: The shape to answer in, or None.
           at: The concrete nous it is taken at.
+          effort: The turn override resolved for this node, or None to inherit.
           deadline: The `time.monotonic()` past which no try is begun, or None for none.
 
         Yields:
@@ -2172,7 +2209,9 @@ class SessionBase(ABC):
                 # this turn's, and nothing of it goes there.
                 raise Failed(1, [stood_in.backend], "", f"turn cut off: {self._cut}")
             self._took = session
-            yield from session._tries(prompt, schema=schema, at=at, deadline=deadline)
+            yield from session._tries(
+                prompt, schema=schema, at=at, effort=effort, deadline=deadline
+            )
 
     def _shaped_ask(self, prompt: str, schema: type[BaseModel] | None) -> str:
         """The prompt as the backend is to be given it, shape and all.
@@ -3013,7 +3052,9 @@ class SessionBase(ABC):
                 "taken a turn since; fork it again to branch from where it is now"
             )
 
-    def pursue(self, objective: str, *, suppress: bool = False) -> str:
+    def pursue(
+        self, objective: str, *, suppress: bool = False, effort: str | None = None
+    ) -> str:
         """Runs the session under a goal, which the agent then keeps itself going toward.
 
         This is the backend's own goal feature rather than a prompt that asks for one: the
@@ -3023,6 +3064,7 @@ class SessionBase(ABC):
 
         Args:
           objective: What the agent is to have achieved before it stops.
+          effort: The rung for this goal alone, "auto" for the default, or None to inherit.
           suppress: Whether a goal that fails answers with nothing instead of raising, as
             for :meth:`__call__`.
 
@@ -3035,25 +3077,32 @@ class SessionBase(ABC):
             not `suppress` is set: a flow asking for one it has not got is a flow to correct.
           RuntimeError: If goals were disabled for this agent, whether or not `suppress` is
             set: a flow that disabled them retains control of every continuation.
+          TypeError: If effort is neither a string nor None.
+          Unserved: If the backend has no such effort.
           subprocess.CalledProcessError: If the turn fails and `suppress` is not set.
         """
         if not self._agent.goals_enabled:
             raise RuntimeError(f"{self._agent.id}: goals are disabled")
-        # A goal is turns of this conversation like any other, however many of them the
-        # backend takes: it opens a session that has none and moves one that has.
-        if self._id is None:
-            self._at_the_boundary()
-            # And names one of its own, as an attempt at a turn does.
-            self._named_as = None
-        self._turns += 1
-        try:
-            return self._pursue(objective)
-        except Unrecoverable:
-            raise  # not covered by `suppress`, for the reason it is not in a turn
-        except subprocess.CalledProcessError:
-            if not suppress:
-                raise
-            return ""
+        effort = self._agent._thinks(effort)
+        with self._lock:
+            if self._working:
+                raise RuntimeError("session is already taking a turn")
+            with self._at_effort(effort):
+                # A goal is turns of this conversation like any other, however many of them the
+                # backend takes: it opens a session that has none and moves one that has.
+                if self._id is None:
+                    self._at_the_boundary()
+                    # And names one of its own, as an attempt at a turn does.
+                    self._named_as = None
+                self._turns += 1
+                try:
+                    return self._pursue(objective)
+                except Unrecoverable:
+                    raise  # not covered by `suppress`, for the reason it is not in a turn
+                except subprocess.CalledProcessError:
+                    if not suppress:
+                        raise
+                    return ""
 
     def _pursue(self, objective: str) -> str:
         """Runs the session under a goal, which each backend reaches for its own way.

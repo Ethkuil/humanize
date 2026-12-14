@@ -1138,8 +1138,9 @@ def test_stopping_the_agent_takes_its_server_down(
     assert _servers(spawner)[0].returncode is not None
 
 
+@pytest.mark.parametrize(("nous", "expected"), [("", "high"), ("pinned", "low")])
 def test_a_goal_is_set_on_the_thread_and_pursued_until_met(
-    spawner: Spawner, server: _Server, tmp_path: Path
+    spawner: Spawner, server: _Server, tmp_path: Path, nous: str, expected: str
 ) -> None:
     def pursued(proc: Process, thread: str, turn: str) -> None:
         proc.say(
@@ -1155,8 +1156,10 @@ def test_a_goal_is_set_on_the_thread_and_pursued_until_met(
         )
 
     server.turns = [pursued]
-    session = _agent().new(tmp_path)
-    assert session.pursue("ship it") == "met it"
+    session = _agent(effort="low", nous=nous).new(tmp_path)
+    assert session.pursue("ship it", effort="high") == "met it"
+    assert server.called("turn/start")[0]["effort"] == expected
+    assert session.effort == "low"
     (goal,) = server.called("thread/goal/set")
     assert goal == {"threadId": "th-1", "objective": "ship it"}
     assert session.id == "th-1"
@@ -1428,6 +1431,21 @@ def test_model_and_effort_move_the_next_turns(
     assert (turned["model"], turned["effort"]) == ("gpt-y", "medium")
     assert session.model == "gpt-y"
     assert _native(session, "/model") == "model gpt-y, effort medium"
+
+
+def test_turn_effort_returns_to_the_native_chat_setting(
+    spawner: Spawner, server: _Server, tmp_path: Path
+) -> None:
+    session = _agent(effort="low").new(tmp_path)
+    assert "medium" in _native(session, "/effort medium")
+    list(session.stream("plan", effort="high"))
+    list(session.stream("summarize", effort="auto"))
+    session("continue")
+
+    plan, summary, resumed = server.called("turn/start")
+    assert plan["effort"] == "high"
+    assert "effort" not in summary
+    assert resumed["effort"] == "medium"
 
 
 def test_an_effort_codex_has_no_word_for_is_refused_and_left(
